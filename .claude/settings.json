@@ -34,7 +34,8 @@
       "Bash(gcloud logging read *)",
       "Bash(firebase login:list *)",
       "Bash(md5 -q *)",
-      "Bash(sips -g *)"
+      "Bash(sips -g *)",
+      "Bash(gcloud run services describe *)"
     ]
   },
   "hooks": {
@@ -51,5 +52,8 @@
         ]
       }
     ]
+  },
+  "worktree": {
+    "bgIsolation": "none"
   }
 }
