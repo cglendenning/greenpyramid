@@ -46,6 +46,9 @@ test('admin aggregate contains no raw profile or message content', () => {
 // timing, and the explicit ledger-versus-invoice billing boundary.
 test('admin metrics deduplicates lifecycle events and computes conversion timing', () => {
   const result = buildAdminMetrics({
+    // Pinned inside the fixture data's 30-day window: usersCreatedByDay
+    // defaults `now` to the real date, which drifts past September 2026.
+    now: new Date('2026-09-15T00:00:00Z'),
     authUsers: [
       { uidHash: 'u1', createdAt: '2026-09-01T00:00:00.000Z' },
       { uidHash: 'u2', createdAt: '2026-09-01T00:00:00.000Z' },
