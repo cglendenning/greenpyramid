@@ -161,6 +161,12 @@ export function buildAdminMetrics({
     user.events.has('setup_begin') && user.setupComplete).length;
   const setupAbandonedUsers = allUsers.filter((user) => user.events.has('setup_begin') && !user.setupComplete).length;
   const trialStartedUsers = allUsers.filter((user) => user.trialStartedAtMs != null || user.events.has('trial_started')).length;
+  // D-165: "Build my pyramid" is the setup commitment moment. Taps count
+  // every press (including repeats after a failed attempt); users are
+  // deduplicated like every other cohort.
+  const buildPyramidUsers = allUsers.filter((user) => user.events.has('build_pyramid_tap'));
+  const startedBuildUsers = buildPyramidUsers.filter((user) => user.events.has('setup_begin')).length;
+  const completedBuildUsers = buildPyramidUsers.filter((user) => user.setupComplete).length;
   const preTrialUsers = allUsers.filter((user) => user.entitlement === 'pre_trial').length;
   const trialingUsers = allUsers.filter((user) => user.entitlement === 'trialing').length;
   const lapsedUsers = allUsers.filter((user) => user.entitlement === 'lapsed').length;
@@ -216,6 +222,12 @@ export function buildAdminMetrics({
         setupStartedUsers,
       ),
       subscriptionRate: ratio(subscribedUsers, trialStartedUsers),
+    },
+    buildPyramid: {
+      taps: eventCounts.get('build_pyramid_tap') || 0,
+      uniqueUsers: buildPyramidUsers.length,
+      startToBuildRate: ratio(startedBuildUsers, setupStartedUsers),
+      buildToCompleteRate: ratio(completedBuildUsers, buildPyramidUsers.length),
     },
     cohorts: {
       downloadedUsers,

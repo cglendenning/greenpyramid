@@ -659,7 +659,10 @@ class _SetupScreenState extends State<SetupScreen> {
                     ? const Text('Current',
                         style: TextStyle(color: AppColors.brandGreen))
                     : null,
-                onTap: isCurrent ? null : () => Navigator.of(sheetContext).pop(text),
+                // Tapping the current statement just closes the list with
+                // nothing changed; any other restores that statement.
+                onTap: () =>
+                    Navigator.of(sheetContext).pop(isCurrent ? null : text),
               );
             },
           ),
@@ -990,7 +993,7 @@ class _SetupScreenState extends State<SetupScreen> {
   Future<void> _confirmCategories() async {
     final invalid = SetupService.validateCategories(_categories);
     if (invalid != null) {
-      setState(() => _error = invalid);
+      await _showNotice('Check your categories', invalid);
       return;
     }
     setState(() => _busy = true);
@@ -1189,26 +1192,20 @@ class _SetupScreenState extends State<SetupScreen> {
   static const _rateLimitWindow = Duration(seconds: 61);
   bool _habitPacing = false;
 
-  Future<List<String>> _proposeHabitsPaced({
+  Future<Map<String, List<String>>> _proposeHabitsPaced({
     required BoardSession session,
-    required String categoryName,
-    String? essence,
-    required int maxAllowed,
+    required List<HabitProposalRequest> requests,
   }) async {
-    Future<List<String>> propose() => _setup.proposeHabits(
-          session: session,
-          categoryName: categoryName,
-          essence: essence,
-          maxAllowed: maxAllowed,
-        );
+    Future<Map<String, List<String>>> propose() =>
+        _setup.proposePyramidHabits(session: session, requests: requests);
     try {
       return await propose();
     } catch (e) {
       final perMinute = (e is RateLimitedException && e.scope == 'minute') ||
           (e is AiBudgetException && e.perMinute);
       if (!perMinute || !mounted) rethrow;
-      debugPrint('SetupScreen: habit proposal for "$categoryName" hit the '
-          'per-minute limit; retrying after the window resets');
+      debugPrint('SetupScreen: habit proposal hit the per-minute limit; '
+          'retrying after the window resets');
       setState(() => _habitPacing = true);
       try {
         await Future<void>.delayed(_rateLimitWindow);
@@ -1223,15 +1220,17 @@ class _SetupScreenState extends State<SetupScreen> {
     final session = _session;
     if (session == null) return;
     setState(() => _habitProposalBlocked = false);
+    // D-148: habits are one derivation — every category still missing
+    // habits is proposed in a single call, which also keeps setup within
+    // R-SPEND's per-minute limit instead of tripping it at the last step.
     var totalCommitted = 0;
+    final requests = <HabitProposalRequest>[];
     for (var i = 0; i < _categories.length; i++) {
       final c = _categories[i];
       if ((_habitsByCategory[c.name] ?? []).isNotEmpty) {
         totalCommitted += _habitsByCategory[c.name]!.length;
         continue;
       }
-      setState(
-          () => _habitCategoriesLoading = {..._habitCategoriesLoading, c.name});
       final essence = _foundational
           .where((f) => f.categoryName == c.name)
           .map((f) => f.capturedEssence)
@@ -1244,32 +1243,53 @@ class _SetupScreenState extends State<SetupScreen> {
       final remainingAfterThis = _categories.length - 1 - i;
       final maxAllowed =
           (_maxTotalHabits - totalCommitted - remainingAfterThis).clamp(1, 2);
-      try {
-        final habits = await _proposeHabitsPaced(
-          session: session,
-          categoryName: c.name,
-          essence: essence,
-          maxAllowed: maxAllowed,
-        );
-        if (!mounted || _manual) return;
-        if (habits.isEmpty ||
-            habits.length > maxAllowed ||
-            habits.any((h) =>
-                h.trim().isEmpty || h.length > 40 || looksLikePlaceholder(h)))
-          throw CouncilClientException(
-              'Invalid habit proposal. Add your own habits.');
-        totalCommitted += habits.length;
-        setState(() => _habitsByCategory[c.name] = habits);
-      } catch (e) {
-        // D-148: preserve the draft and expose recovery only. User-edited
-        // explanations are allowed to be provisional or empty, but a
-        // failed structured derivation must not become manual completion.
-        debugPrint('SetupScreen: habit proposal failed for "${c.name}": $e');
-        setState(() => _habitProposalBlocked = true);
-        setState(() => _habitsByCategory[c.name] = const []);
-      } finally {
+      // Reserved up front as if this category uses its full allowance, so
+      // the caps sent together in one call can never sum past the total.
+      totalCommitted += maxAllowed;
+      requests.add(HabitProposalRequest(
+          categoryName: c.name, essence: essence, maxAllowed: maxAllowed));
+    }
+    if (requests.isEmpty) return;
+    final names = {for (final r in requests) r.categoryName};
+    setState(
+        () => _habitCategoriesLoading = {..._habitCategoriesLoading, ...names});
+    try {
+      final proposed =
+          await _proposeHabitsPaced(session: session, requests: requests);
+      if (!mounted || _manual) return;
+      final invalid = <String>[];
+      setState(() {
+        for (final r in requests) {
+          final habits = proposed[r.categoryName] ?? const <String>[];
+          final valid = habits.isNotEmpty &&
+              habits.length <= r.maxAllowed &&
+              !habits.any((h) =>
+                  h.trim().isEmpty || h.length > 40 || looksLikePlaceholder(h));
+          _habitsByCategory[r.categoryName] = valid ? habits : const [];
+          if (!valid) invalid.add(r.categoryName);
+        }
+        if (invalid.isNotEmpty) _habitProposalBlocked = true;
+      });
+      if (invalid.isNotEmpty) {
+        debugPrint('SetupScreen: invalid habit proposal for $invalid');
+      }
+    } catch (e) {
+      // D-148: preserve the draft and expose recovery only. User-edited
+      // explanations are allowed to be provisional or empty, but a
+      // failed structured derivation must not become manual completion.
+      debugPrint('SetupScreen: habit proposal failed for $names: $e');
+      if (mounted) {
+        setState(() {
+          _habitProposalBlocked = true;
+          for (final name in names) {
+            _habitsByCategory[name] = const [];
+          }
+        });
+      }
+    } finally {
+      if (mounted) {
         setState(() => _habitCategoriesLoading = {..._habitCategoriesLoading}
-          ..remove(c.name));
+          ..removeAll(names));
       }
     }
   }
@@ -1284,9 +1304,10 @@ class _SetupScreenState extends State<SetupScreen> {
   /// screen chain (pop-then-push-again visibly re-shows the popped-to
   /// screen for however long the intervening work takes).
   Future<void> _onBuildMyPyramidTapped() async {
+    _setup.recordBuildPyramidTap();
     final invalid = SetupService.validateHabits(_categories, _habitsByCategory);
     if (invalid != null) {
-      setState(() => _error = invalid);
+      await _showNotice('Check your habits', invalid);
       return;
     }
     final firstName = await _setup.firstName();
@@ -1325,6 +1346,9 @@ class _SetupScreenState extends State<SetupScreen> {
             throw CouncilClientException('Link your account to finish.');
         } else {
           if (!mounted) return;
+          // D-112: the anonymous account this draft was built in, captured
+          // before linking can switch to an existing account.
+          final draftUid = _setup.auth.currentUid;
           await Navigator.of(context).push(MaterialPageRoute(
               builder: (_) => AccountCreationScreen(
                     onPause: () {
@@ -1332,6 +1356,16 @@ class _SetupScreenState extends State<SetupScreen> {
                       _pause();
                     },
                     onDone: ({required switchedToExistingAccount}) async {
+                      if (switchedToExistingAccount &&
+                          draftUid != null &&
+                          await _accountHasPyramidOrUnknown() &&
+                          await _adoptNewPyramidIfChosen(draftUid)) {
+                        if (!mounted) return;
+                        Navigator.of(context).pop();
+                        Navigator.of(context).pop();
+                        await _confirmHabitsAndClose();
+                        return;
+                      }
                       if (switchedToExistingAccount) {
                         final uid = _setup.auth.currentUid;
                         if (uid != null) {
@@ -1451,19 +1485,30 @@ class _SetupScreenState extends State<SetupScreen> {
             children: [
               Column(
                 children: [
-                  Row(children: [
+                  Wrap(children: [
                     TextButton(
                         onPressed: _startOver, child: const Text('Start over')),
                     if (_error != null)
                       TextButton(
                           onPressed: _busy ? null : _retryCurrentPhase,
-                          child: const Text('Retry')),
+                          child: Text(_retryLabel)),
                   ]),
                   if (_error != null)
                     Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Text(_error!,
-                          style: const TextStyle(color: Colors.redAccent)),
+                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(_error!,
+                              style: const TextStyle(color: Colors.redAccent)),
+                          const SizedBox(height: 4),
+                          const Text(
+                              'Retry repeats only the step that failed. '
+                              'Everything you have done so far is saved.',
+                              style:
+                                  TextStyle(color: AppColors.textSecondary)),
+                        ],
+                      ),
                     ),
                   Expanded(child: _buildBody()),
                   if (_phase == _Phase.opening ||
@@ -1540,8 +1585,14 @@ class _SetupScreenState extends State<SetupScreen> {
         }
         break;
       case _Phase.habits:
+        // Missing proposals are asked for again; with every category
+        // filled, the failure was finishing setup, so that is retried.
         setState(() => _habitProposalBlocked = false);
-        await _loadAllHabits();
+        if (_habitsMissing) {
+          await _loadAllHabits();
+        } else {
+          await _onBuildMyPyramidTapped();
+        }
         break;
       default:
         if (_session == null) {
@@ -1549,6 +1600,32 @@ class _SetupScreenState extends State<SetupScreen> {
         } else {
           await _runMiraTurn();
         }
+    }
+  }
+
+  bool get _habitsMissing =>
+      _categories.any((c) => (_habitsByCategory[c.name] ?? const []).isEmpty);
+
+  // Names exactly what Retry will repeat, matching _retryCurrentPhase.
+  String get _retryLabel {
+    switch (_phase) {
+      case _Phase.openingVision:
+        if (_visionSteering && _visionSteeringQuestion == null) {
+          return 'Retry the question';
+        }
+        return _visionSteering
+            ? 'Retry rewriting the statement'
+            : 'Retry writing the statement';
+      case _Phase.categories:
+        return 'Retry proposing categories';
+      case _Phase.essences:
+        return 'Retry the reply';
+      case _Phase.habits:
+        return _habitsMissing
+            ? 'Retry missing habits'
+            : 'Retry building my pyramid';
+      default:
+        return _session == null ? 'Retry starting setup' : 'Retry the reply';
     }
   }
 
@@ -1704,10 +1781,16 @@ class _SetupScreenState extends State<SetupScreen> {
           OnboardingStyles.accentDivider,
           const SizedBox(height: 16),
           const Text(
+            // D-084: each foundational category is explored by a different
+            // advisor, so this introduces them rather than promising Mira.
             "Green Pyramid is built around four advisors, each with their "
-            "own way of seeing things. Right now you're talking with "
-            "Mira, alone — later, once your pyramid exists, all four are "
-            "here whenever you want a fuller conversation.",
+            "own way of seeing things. Until now you've been talking only "
+            "with Mira. As you go deeper into your three foundational "
+            "categories, you're talking with the wider Council of "
+            "Advisors: each category is explored by a different advisor. "
+            "Once your "
+            "pyramid exists, all four are here whenever you want a fuller "
+            "conversation.",
             style: OnboardingStyles.subhead,
           ),
           const SizedBox(height: 24),
@@ -2191,6 +2274,7 @@ class _SetupScreenState extends State<SetupScreen> {
               final text = AiGuard.sanitizeField(controller.text, maxChars: 40);
               if (text.isNotEmpty) {
                 setState(() {
+                  _error = null;
                   _habitsByCategory[categoryName] = [
                     for (final h in _habitsByCategory[categoryName] ?? const [])
                       if (h == current) text else h,
@@ -2206,7 +2290,114 @@ class _SetupScreenState extends State<SetupScreen> {
     );
   }
 
+  // D-112: if the check itself fails, ask anyway — a needless question is
+  // harmless, silently replacing the new setup is not.
+  Future<bool> _accountHasPyramidOrUnknown() async {
+    try {
+      return await _setup.currentAccountHasPyramid();
+    } catch (e) {
+      debugPrint('SetupScreen: could not check for an existing pyramid: $e');
+      return true;
+    }
+  }
+
+  // D-112: the account just signed into already has a pyramid. Asks which
+  // to keep; "Use the pyramid I just built" is confirmed separately because
+  // it erases the account's existing pyramid. Returns true once the new
+  // draft has been moved into the account (setup then completes with it),
+  // false to keep the existing pyramid — the draft stays on this device
+  // either way. A failed move explains itself and asks again.
+  Future<bool> _adoptNewPyramidIfChosen(String draftUid) async {
+    while (mounted) {
+      final useNew = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: const Text('This account already has a pyramid',
+              style: TextStyle(color: AppColors.textPrimary)),
+          content: const Text(
+              'The account you signed in with already holds a pyramid from '
+              'an earlier setup. Which one do you want to keep?',
+              style: TextStyle(color: AppColors.textSecondary)),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Keep my existing pyramid')),
+            TextButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Use the pyramid I just built')),
+          ],
+        ),
+      );
+      if (useNew != true || !mounted) return false;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: const Text('Replace your existing pyramid?',
+              style: TextStyle(color: AppColors.textPrimary)),
+          content: const Text(
+              'This erases the categories, habits, explanations and check-in '
+              'history saved in that account and replaces them with the '
+              'pyramid you just built. This cannot be undone.',
+              style: TextStyle(color: AppColors.textSecondary)),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Go back')),
+            TextButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Replace it')),
+          ],
+        ),
+      );
+      if (confirmed != true) continue;
+      try {
+        await _setup.adoptDraftIntoExistingAccount(fromUid: draftUid);
+        return true;
+      } on CouncilClientException catch (e) {
+        if (mounted) await _showNotice('Could not switch pyramids', e.message);
+      } catch (e) {
+        debugPrint('SetupScreen: adopting the new pyramid failed: $e');
+        if (mounted) {
+          await _showNotice(
+              'Could not switch pyramids',
+              'Something went wrong moving your new pyramid. It is still '
+                  'saved on this device; try again.');
+        }
+      }
+    }
+    return false;
+  }
+
+  // A limit or validation message the person resolves themselves — shown as
+  // a dismissible dialog, not the persistent error line, which is reserved
+  // for failures that Retry can fix.
+  Future<void> _showNotice(String title, String message) => showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: Text(title,
+              style: const TextStyle(color: AppColors.textPrimary)),
+          content: Text(message,
+              style: const TextStyle(color: AppColors.textSecondary)),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('OK')),
+          ],
+        ),
+      );
+
   void _addHabit(String categoryName) {
+    final blocked =
+        SetupService.habitAddBlockedReason(categoryName, _habitsByCategory);
+    if (blocked != null) {
+      _showNotice('Remove a habit first', blocked);
+      return;
+    }
     final controller = TextEditingController();
     showDialog<void>(
       context: context,
@@ -2228,14 +2419,7 @@ class _SetupScreenState extends State<SetupScreen> {
               final text = AiGuard.sanitizeField(controller.text, maxChars: 40);
               if (text.isNotEmpty) {
                 setState(() {
-                  if ((_habitsByCategory[categoryName]?.length ?? 0) >= 2 ||
-                      _habitsByCategory.values
-                              .fold<int>(0, (n, hs) => n + hs.length) >=
-                          10) {
-                    _error =
-                        'Choose one or two habits per category, at most ten total.';
-                    return;
-                  }
+                  _error = null;
                   _habitsByCategory[categoryName] = [
                     ...?_habitsByCategory[categoryName],
                     text,
@@ -2288,14 +2472,6 @@ class _SetupScreenState extends State<SetupScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (_habitPacing)
-            const Padding(
-              padding: EdgeInsets.only(bottom: 16),
-              child: Text(
-                  'Pausing about a minute to stay within request limits, '
-                  'then finishing the rest of your habits.',
-                  style: TextStyle(color: AppColors.textSecondary)),
-            ),
           // D-069: explicit, not implicit — the chips below are editable
           // right here, but nothing said so in words, and nothing said
           // these default to a daily schedule (D-041) or that either fact
@@ -2349,6 +2525,9 @@ class _SetupScreenState extends State<SetupScreen> {
                         // to drop it entirely.
                         onPressed: () => _editHabit(c.name, h),
                         onDeleted: () => setState(() {
+                          // Any earlier failure message is stale once the
+                          // habits change.
+                          _error = null;
                           _habitsByCategory[c.name] = [
                             for (final x in _habitsByCategory[c.name]!)
                               if (x != h) x,
@@ -2368,12 +2547,43 @@ class _SetupScreenState extends State<SetupScreen> {
               ),
             const SizedBox(height: 16),
           ],
-          ElevatedButton(
-            onPressed: (_busy || _habitCategoriesLoading.isNotEmpty)
-                ? null
-                : _onBuildMyPyramidTapped,
-            child: const Text('Build my pyramid'),
+          // Shown beside the button the person is waiting on, not at the
+          // top of a list they have scrolled past.
+          if (_habitPacing)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 12),
+              child: Text(
+                  'Pausing about a minute to stay within request limits, '
+                  'then finishing the rest of your habits.',
+                  style: TextStyle(color: AppColors.textSecondary)),
+            ),
+          // The last action in setup, so it reads as the finish line: a
+          // labelled final step and the full-width brand-green button.
+          const SizedBox(height: 8),
+          const Text('Final step — this is it',
+              style: TextStyle(
+                  color: AppColors.brandGreen,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.5)),
+          const SizedBox(height: 4),
+          const Text(
+              'Everything you have shared comes together now. One tap and '
+              'your pyramid takes shape. You can fine-tune any habit later.',
+              style: TextStyle(color: AppColors.textSecondary)),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            height: 56,
+            child: ElevatedButton(
+              onPressed: (_busy || _habitCategoriesLoading.isNotEmpty)
+                  ? null
+                  : _onBuildMyPyramidTapped,
+              style: OnboardingStyles.primaryButton,
+              child: const Text('Build my pyramid',
+                  style: OnboardingStyles.buttonLabel),
+            ),
           ),
+          const SizedBox(height: 24),
         ],
       ),
     );

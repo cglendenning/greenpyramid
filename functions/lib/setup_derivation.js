@@ -142,6 +142,26 @@ export function habitsTool(maxAllowed) {
 // range ("2-3 sprints") or bundled several conditions into one checkbox
 // ("desk clear, phone silent, distractions removed"), both ambiguous for
 // something meant to be a single yes/no daily check.
+// D-097: the habit-quality rules shared by the single-category and the
+// whole-pyramid proposals, so both hold every habit to the same bar.
+const HABIT_RULES =
+  ' Each habit is a short, concrete, dailyable action someone can check off in one glance — a hard limit of ' +
+  '40 characters, ideally closer to five words, never a full sentence, never a vague aspiration like "be ' +
+  'healthier" or "improve relationships". Never a range ("2-3 times") — pick one clear number or drop the ' +
+  'count entirely. Never several conditions strung together into one checkbox ("X, Y, and Z") — pick the ' +
+  'single most important one and leave the rest for another habit or another day. ';
+
+const DISTINCT_HABITS_RULE =
+  ` If you're proposing more than one habit, each must target a genuinely different aspect of this value — ` +
+  `never multiple phrasings of the same underlying action (three different hard workouts is one habit said ` +
+  `three ways, not three habits; three flavors of studying the same narrow subject is the same trap). If you ` +
+  `can't think of habits that are truly distinct from each other, propose fewer, not more — a single ` +
+  `well-chosen habit beats three overlapping ones.`;
+
+const TRANSCRIPT_RULE =
+  ' Use the conversation as the source for personalized actions; do not invent interests or motivations. ' +
+  'It takes precedence over a name-only fallback.';
+
 export function buildDeriveHabitsPrompt({ categoryName, essence, existingHabits = [], maxAllowed = 3, transcript = [] }) {
   const name = sanitize(categoryName, 60);
   const essenceText = essence ? sanitize(essence, 400) : null;
@@ -152,22 +172,97 @@ export function buildDeriveHabitsPrompt({ categoryName, essence, existingHabits 
     (essenceText
       ? `Their own words for why this category matters to them: "${essenceText}" — let this shape which habits you propose, not just the category name.`
       : 'No stated reason exists for this category yet — propose from the category name alone, and do not invent one.') +
-    (transcript.length ? ' Use the conversation as the source for personalized actions; do not invent interests or motivations. It takes precedence over a name-only fallback.' : '') +
-    ' Each habit is a short, concrete, dailyable action someone can check off in one glance — a hard limit of ' +
-    '40 characters, ideally closer to five words, never a full sentence, never a vague aspiration like "be ' +
-    'healthier" or "improve relationships". Never a range ("2-3 times") — pick one clear number or drop the ' +
-    'count entirely. Never several conditions strung together into one checkbox ("X, Y, and Z") — pick the ' +
-    'single most important one and leave the rest for another habit or another day. ' +
+    (transcript.length ? TRANSCRIPT_RULE : '') +
+    HABIT_RULES +
     (blacklist.length
       ? `Never repeat or closely restate any of these already-chosen habits: ${blacklist.join('; ')}.`
       : '') +
-    ` If you're proposing more than one habit, each must target a genuinely different aspect of this value — ` +
-    `never multiple phrasings of the same underlying action (three different hard workouts is one habit said ` +
-    `three ways, not three habits; three flavors of studying the same narrow subject is the same trap). If you ` +
-    `can't think of habits that are truly distinct from each other, propose fewer, not more — a single ` +
-    `well-chosen habit beats three overlapping ones. Call propose_habits with 1 to ${max} habits.`;
+    DISTINCT_HABITS_RULE +
+    ` Call propose_habits with 1 to ${max} habits.`;
   const user = `Category: '${name}'` + (transcript.length ? `\nREFERENCE — USER CONVERSATION:\n${transcriptText(transcript)}` : '');
   return { system, user };
+}
+
+// D-148/D-068: habits are one derivation for the whole pyramid — one model
+// call proposing for every requested category at once (each with its own
+// cap, which the caller allocates so the pyramid stays within R-HABITS'
+// total), rather than one call per category, which also kept tripping
+// R-SPEND's per-minute limit at the final step of every setup.
+function clampMax(value) {
+  return Math.min(2, Math.max(1, Number(value) || 1));
+}
+
+export function pyramidHabitsTool(categories) {
+  const names = categories.map((c) => sanitize(c.name, 60));
+  return {
+    name: 'propose_pyramid_habits',
+    description:
+      'Propose concrete daily habits for every listed category of the pyramid at once, respecting each ' +
+      'category\'s own maximum.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        categories: {
+          type: 'array',
+          minItems: names.length,
+          maxItems: names.length,
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', enum: names },
+              habits: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 2,
+                items: { type: 'string', minLength: 1, maxLength: 40 },
+              },
+            },
+            required: ['name', 'habits'],
+          },
+        },
+      },
+      required: ['categories'],
+    },
+  };
+}
+
+export function buildDerivePyramidHabitsPrompt({ categories, transcript = [] }) {
+  const lines = categories.map((c) => {
+    const essence = c.essence ? sanitize(c.essence, 400) : null;
+    return `- '${sanitize(c.name, 60)}' (at most ${clampMax(c.maxAllowed)}): ` +
+      (essence ? `their own words for why it matters: "${essence}"` : 'no stated reason yet — do not invent one');
+  });
+  const system =
+    'You propose daily habits for several categories of someone\'s life pyramid in one pass. Where a ' +
+    'category has their own words for why it matters, let those shape its habits, not just its name.' +
+    (transcript.length ? TRANSCRIPT_RULE : '') +
+    HABIT_RULES +
+    'No habit may repeat or closely restate another, across all categories.' +
+    DISTINCT_HABITS_RULE +
+    ' Give every listed category at least one habit and never more than its own maximum. Call ' +
+    'propose_pyramid_habits once, covering every category.';
+  const user = `CATEGORIES:\n${lines.join('\n')}` +
+    (transcript.length ? `\nREFERENCE — USER CONVERSATION:\n${transcriptText(transcript)}` : '');
+  return { system, user };
+}
+
+// Maps the model's answer back to the requested categories: each is
+// trimmed to its own cap, and a category the model skipped makes the whole
+// answer invalid, since a partial pyramid cannot complete setup.
+export function normalizePyramidHabits(toolInput, categories) {
+  const byName = new Map(
+    (toolInput?.categories || []).map((c) => [String(c?.name ?? ''), c?.habits]));
+  const habitsByCategory = {};
+  for (const category of categories) {
+    const name = sanitize(category.name, 60);
+    const habits = (Array.isArray(byName.get(name)) ? byName.get(name) : [])
+      .map((h) => String(h).trim())
+      .filter((h) => h.length > 0)
+      .slice(0, clampMax(category.maxAllowed));
+    if (habits.length === 0) throw new Error(`missing_habits:${name}`);
+    habitsByCategory[category.name] = habits;
+  }
+  return habitsByCategory;
 }
 
 // D-042/D-093: the vision statement — written by the Council collectively

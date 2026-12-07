@@ -173,6 +173,7 @@ class Dashboard extends StatelessWidget {
     final c = data['cost'] as Map<String, dynamic>;
     final cohorts = _map(data['cohorts']);
     final conversion = _map(data['conversion']);
+    final buildPyramid = _map(data['buildPyramid']);
     final claude = _map(c['claude']);
     final firebase = _map(c['firebase']);
     final allServices = _map(c['allServices']);
@@ -303,6 +304,8 @@ class Dashboard extends StatelessWidget {
               'A private view of use, conversion, and operating cost.',
             ),
             const SizedBox(height: 20),
+            _buildPyramidCard(context, buildPyramid),
+            const SizedBox(height: 20),
             Wrap(
               spacing: 12,
               runSpacing: 12,
@@ -325,6 +328,14 @@ class Dashboard extends StatelessWidget {
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
             ),
             _bar('Download → setup', _number(conversion['setupStartRate'])),
+            _bar(
+              'Setup → Build tap',
+              _number(buildPyramid['startToBuildRate']),
+            ),
+            _bar(
+              'Build tap → complete',
+              _number(buildPyramid['buildToCompleteRate']),
+            ),
             _bar(
               'Setup completion',
               _number(conversion['setupCompletionRate']),
@@ -454,6 +465,66 @@ class Dashboard extends StatelessWidget {
       value is Map ? value.cast<String, dynamic>() : <String, dynamic>{};
 
   double _number(dynamic value) => value is num ? value.toDouble() : 0;
+
+  /// D-165: "Build my pyramid" is the setup commitment moment, so it leads
+  /// the dashboard rather than sitting among the other funnel bars.
+  Widget _buildPyramidCard(BuildContext context, Map<String, dynamic> stats) {
+    final scheme = Theme.of(context).colorScheme;
+    Widget figure(String value, String label) => Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 34,
+              fontWeight: FontWeight.bold,
+              color: scheme.onPrimaryContainer,
+            ),
+          ),
+          Text(label, style: TextStyle(color: scheme.onPrimaryContainer)),
+        ],
+      ),
+    );
+    String percent(String key) => '${(_number(stats[key]) * 100).round()}%';
+    return Card(
+      color: scheme.primaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Build my pyramid',
+              style: TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.bold,
+                color: scheme.onPrimaryContainer,
+              ),
+            ),
+            Text(
+              'The setup commitment moment',
+              style: TextStyle(color: scheme.onPrimaryContainer),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                figure('${stats['taps'] ?? 0}', 'Taps'),
+                figure('${stats['uniqueUsers'] ?? 0}', 'People'),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                figure(percent('startToBuildRate'), 'of setup starts tap Build'),
+                figure(percent('buildToCompleteRate'), 'of tappers finish setup'),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   String _money(dynamic value) =>
       value is num ? '\$${value.toStringAsFixed(2)}' : 'Not available';

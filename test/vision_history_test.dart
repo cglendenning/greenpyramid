@@ -111,6 +111,9 @@ void main() {
       final body = source.substring(start, end);
       expect(body, contains('_setup.restoreVisionStatement(chosen)'));
       expect(body, contains("'Current'"));
+      // The current statement closes the list unchanged rather than being
+      // a dead, untappable row.
+      expect(body, contains('pop(isCurrent ? null : text)'));
       expect(body, contains('_saveDraft()'));
     });
 

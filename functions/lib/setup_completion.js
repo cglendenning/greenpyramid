@@ -33,9 +33,15 @@ export async function completeSetup(store, uid, sessionId, now = new Date()) {
     const p = existingProfile.data() || {};
     const date = value => value == null ? null : (value.toDate?.() || new Date(value)).toISOString();
     const response = pending => ({requestId:sessionId, completionId:sessionId, entitlement:p.entitlement || 'pre_trial', trialGrantPending:pending, trialStartedAt:date(p.trialStartedAt), trialExpiresAt:date(p.trialExpiresAt)});
+    // D-112/D-177: a completed account may complete a new setup only after
+    // its pyramid was erased by an explicit user choice ("Set up again", or
+    // adopting a pyramid just built in an anonymous session). Replacing a
+    // pyramid never re-arms a trial: trial state is kept as it was.
+    let replacing = false;
     if (user.data()?.setupCompletionId) {
-      if (user.data().setupCompletionId !== sessionId) throw new Error('setup_already_complete');
-      return response(p.trialGrantPending ?? true);
+      if (user.data().setupCompletionId === sessionId) return response(p.trialGrantPending ?? true);
+      if (p.setupComplete !== false) throw new Error('setup_already_complete');
+      replacing = true;
     }
     if (draft.data()?.type !== 'setup' || draft.data()?.isComplete) throw new Error('invalid_setup_session');
     const state = validateSetupDraft(draft.data()?.setupDraft?.state);
@@ -45,8 +51,8 @@ export async function completeSetup(store, uid, sessionId, now = new Date()) {
     tx.set(session, { isComplete: true, completedAt: now }, { merge: true });
     tx.set(profile, {
       categories: state.categories.map(c => ({id:c.position, cat:c.name, description:c.description, position:c.position, created:now.toISOString(), activeEssence:state.foundational.find(f=>f.categoryId===c.position)?.essence ?? ''})), visionStatement: state.vision, firstName,
-      setupComplete: true, trialGrantPending: true,
+      setupComplete: true, trialGrantPending: replacing ? (p.trialGrantPending ?? false) : true,
     }, { merge: true });
-    return response(true);
+    return response(replacing ? (p.trialGrantPending ?? false) : true);
   });
 }

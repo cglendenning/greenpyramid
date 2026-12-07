@@ -1,3 +1,5 @@
+import 'dart:async' show unawaited;
+
 import '../models/board_session.dart';
 import 'account_reset_service.dart';
 import 'ai_guard.dart';
@@ -10,6 +12,7 @@ import 'sync_service.dart';
 import 'setup_draft_store.dart';
 import 'entitlement_service.dart';
 import 'model_output_guard.dart';
+import 'telemetry_service.dart';
 import 'package:sqflite/sqflite.dart';
 
 /// D-032: orchestrates the single continuous setup conversation — one
@@ -26,12 +29,14 @@ class SetupService {
       SyncService? sync,
       AuthService? auth,
       AccountResetService? accountReset,
-      SetupDraftStore? drafts})
+      SetupDraftStore? drafts,
+      TelemetryService? telemetry})
       : _council = council ?? CouncilService.instance,
         _db = db ?? DatabaseHelper.instance,
         _client = client ?? CouncilClient.instance,
         _sync = sync ?? SyncService.instance,
         _auth = auth ?? AuthService.instance,
+        _telemetryOverride = telemetry,
         drafts = drafts ?? SetupDraftStore(db: db);
 
   static final SetupService instance = SetupService();
@@ -41,6 +46,12 @@ class SetupService {
   final CouncilClient _client;
   final SyncService _sync;
   final AuthService _auth;
+  // Resolved on use rather than in the initializer list, so an instance
+  // created before this dependency existed (a live singleton across a hot
+  // reload) still reaches the shared telemetry service instead of null.
+  final TelemetryService? _telemetryOverride;
+  TelemetryService get _telemetry =>
+      _telemetryOverride ?? TelemetryService.instance;
 
   final SetupDraftStore drafts;
   CouncilService get council => _council;
@@ -120,8 +131,45 @@ class SetupService {
       throw SetupAlreadyCompleteException();
     }
 
-    return _council.createSession(type: BoardSessionType.setup);
+    final session = await _council.createSession(type: BoardSessionType.setup);
+    // D-165: the funnel's "setup started" step — only a brand-new session,
+    // never a resume.
+    unawaited(_telemetry.event('setup_begin'));
+    return session;
   }
+
+  /// D-112: whether the signed-in account already holds a completed pyramid
+  /// — the case where finishing setup must ask which pyramid to keep.
+  Future<bool> currentAccountHasPyramid() async {
+    final uid = _auth.currentUid;
+    return uid != null && await drafts.isSetupComplete(uid);
+  }
+
+  /// D-112: the person explicitly chose the pyramid they just built over the
+  /// one the existing account already holds. The draft is copied in first
+  /// (copy-only; the source in [fromUid] stays intact) and only then is the
+  /// account's old pyramid erased, so an interruption can never lose both.
+  /// Setup then completes normally under the signed-in account.
+  Future<void> adoptDraftIntoExistingAccount({required String fromUid}) async {
+    final toUid = _auth.currentUid;
+    if (toUid == null || toUid == fromUid) {
+      throw CouncilClientException('Sign in to the account you chose first.');
+    }
+    final copied = await drafts.transferForAccountSwitch(
+        fromUid: fromUid, toUid: toUid, replaceCompletedDestination: true);
+    if (!copied) {
+      throw CouncilClientException(
+          'Could not move your new pyramid into that account. It is still '
+          'saved on this device; try again.');
+    }
+    await _sync.eraseCloudPyramid(toUid);
+  }
+
+  /// D-165: every tap on "Build my pyramid" — the moment a person commits
+  /// to their pyramid — is a conversion event, counted whether or not the
+  /// tap then passes validation.
+  void recordBuildPyramidTap() =>
+      unawaited(_telemetry.event('build_pyramid_tap'));
 
   /// D-038: derives the six tiered categories from the transcript so far.
   /// D-077: [existingCategories], non-null, requests a refinement of that
@@ -158,6 +206,16 @@ class SetupService {
       maxAllowed: maxAllowed,
     );
   }
+
+  /// D-148: habits for every category in [requests] from one model call,
+  /// keyed by category name. Missing or invalid categories are left to the
+  /// caller to report, so a retry can ask for just those.
+  Future<Map<String, List<String>>> proposePyramidHabits({
+    required BoardSession session,
+    required List<HabitProposalRequest> requests,
+  }) =>
+      _client.derivePyramidHabits(
+          sessionId: session.sessionId, requests: requests);
 
   /// D-093: the vision statement, written once, right after the opening
   /// conversation concludes — before categories, essences, or habits
@@ -310,6 +368,10 @@ class SetupService {
     return null;
   }
 
+  // R-HABITS (D-068): per_category_max and total_max.
+  static const maxHabitsPerCategory = 2;
+  static const maxTotalHabits = 10;
+
   static String? validateHabits(
       List<CategoryProposal> categories, Map<String, List<String>> habits) {
     if (validateCategories(categories) != null)
@@ -317,7 +379,7 @@ class SetupService {
     var count = 0;
     for (final category in categories) {
       final rows = habits[category.name] ?? [];
-      if (rows.isEmpty || rows.length > 2)
+      if (rows.isEmpty || rows.length > maxHabitsPerCategory)
         return 'Choose one or two habits for each category.';
       if (rows.any((h) =>
               h.trim().isEmpty || h.length > 40 || looksLikePlaceholder(h)) ||
@@ -325,7 +387,25 @@ class SetupService {
         return 'Habits must be distinct, nonempty and at most 40 characters.';
       count += rows.length;
     }
-    return count > 10 ? 'Choose at most ten initial habits.' : null;
+    return count > maxTotalHabits ? 'Choose at most ten initial habits.' : null;
+  }
+
+  /// D-068: why a habit cannot be added to [categoryName] right now, or
+  /// null when it can — checked before the person types anything, so the
+  /// limit is explained up front instead of rejected afterwards.
+  static String? habitAddBlockedReason(
+      String categoryName, Map<String, List<String>> habits) {
+    if ((habits[categoryName]?.length ?? 0) >= maxHabitsPerCategory) {
+      return '$categoryName already has two habits, the most a category '
+          'can hold during setup. Remove one of them first, then add the '
+          'new one.';
+    }
+    final total = habits.values.fold<int>(0, (n, rows) => n + rows.length);
+    if (total >= maxTotalHabits) {
+      return 'Your pyramid already has ten habits, the most setup allows. '
+          'Remove one from any category first, then add the new one.';
+    }
+    return null;
   }
 
   Future<String?> firstName() async =>
@@ -398,8 +478,11 @@ class SetupService {
     await entitlement.requestTrialAfterSetup();
   }
 
-  Future<void> acknowledgeCompletion(BoardSession session) =>
-      _client.completeSetup(session.sessionId);
+  Future<void> acknowledgeCompletion(BoardSession session) async {
+    await _client.completeSetup(session.sessionId);
+    // D-165: recorded only once the server has acknowledged completion.
+    unawaited(_telemetry.event('setup_complete'));
+  }
 
   /// Pushes everything setup just wrote to Firestore (D-147) in one pass,
   /// same as any other profile change — the account bootstrap in

@@ -17,7 +17,7 @@ import { checkSpendLimit, recordCost, reserveCost, settleCost, releaseCost, Spen
 import { guardCallFrequency, RateLimitError } from './lib/rate_limit.js';
 import { getCouncilModel, getNotificationModel } from './lib/model_config.js';
 import { guardAndCountSetupCall, SetupCallLimitError } from './lib/setup_guard.js';
-import { buildDeriveCategoriesPrompt, buildDeriveHabitsPrompt, buildVisionStatementPrompt, buildVisionSteeringQuestionPrompt, CATEGORIES_TOOL, habitsTool, hasVisionOpener } from './lib/setup_derivation.js';
+import { buildDeriveCategoriesPrompt, buildDeriveHabitsPrompt, buildDerivePyramidHabitsPrompt, buildVisionStatementPrompt, buildVisionSteeringQuestionPrompt, CATEGORIES_TOOL, habitsTool, hasVisionOpener, normalizePyramidHabits, pyramidHabitsTool } from './lib/setup_derivation.js';
 import { buildProgressAnalysisPrompt } from './lib/progress_analysis.js';
 import { buildNewsfeedAnalysisPrompt, parseArticleReply, persistNewsfeedArticle } from './lib/newsfeed_analysis.js';
 import { isEligibleForTailoredNotification } from './lib/notification_schedule.js';
@@ -1034,8 +1034,39 @@ app.post('/deriveCategories', requireFirebaseAuth, setupIdempotency(() => admin.
 });
 
 app.post('/deriveHabits', requireFirebaseAuth, setupIdempotency(() => admin.firestore()), async (req, res) => {
-  const { sessionId, categoryName, essence, existingHabits, maxAllowed } = req.body || {};
+  const { sessionId, categoryName, essence, existingHabits, maxAllowed, categories } = req.body || {};
   if (!(await guardCouncilCall(req, res, { isSetup: true, sessionId }))) return;
+
+  // D-148: the whole-pyramid form — every requested category in one model
+  // call. The single-category form below stays for app builds that still
+  // send one request per category.
+  if (Array.isArray(categories)) {
+    if (categories.length < 1 || categories.length > 6) {
+      return res.status(400).json({ error: 'categories_invalid' });
+    }
+    const tool = pyramidHabitsTool(categories);
+    const model = await getCouncilModel();
+    try {
+      const saved = await admin.firestore().collection('users').doc(req.uid).collection('councilSessions').doc(sessionId).get();
+      const transcript = (saved.data()?.messages || []).map(m => ({ advisor: m.advisorKey, text: m.text }));
+      const { system, user } = buildDerivePyramidHabitsPrompt({ categories, transcript });
+      const msg = await claude().messages.create({
+        model,
+        max_tokens: 900,
+        thinking: { type: 'disabled' },
+        system: [{ type: 'text', text: system }],
+        messages: [{ role: 'user', content: user }],
+        tools: [tool],
+        tool_choice: { type: 'tool', name: tool.name },
+      });
+      const toolUse = msg.content.find((b) => b.type === 'tool_use');
+      if (!toolUse) return res.status(502).json({ error: 'no_tool_use_in_response' });
+      return res.json({ habitsByCategory: normalizePyramidHabits(toolUse.input, categories) });
+    } catch (e) {
+      console.error('deriveHabits (pyramid) error:', e.message);
+      return res.status(502).json({ error: e.message });
+    }
+  }
 
   // D-068: maxAllowed is setup_screen.dart's own reservation across all
   // six categories (never more than 10 habits total, never less than 1

@@ -32,6 +32,7 @@ class TelemetryService {
         'screen_open',
         'screen_duration',
         'setup_begin',
+        'build_pyramid_tap',
         'account_link',
         'setup_complete',
         'trial_started',

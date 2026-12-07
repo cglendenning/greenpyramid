@@ -66,6 +66,18 @@ class EntitlementRequiredException implements Exception {
   String toString() => 'Entitlement required (currently: $entitlement)';
 }
 
+/// D-148: one category's share of a whole-pyramid habit proposal.
+class HabitProposalRequest {
+  const HabitProposalRequest({
+    required this.categoryName,
+    this.essence,
+    required this.maxAllowed,
+  });
+  final String categoryName;
+  final String? essence;
+  final int maxAllowed;
+}
+
 class AdvisorTurnResult {
   final String reply;
   final int inputTokens;
@@ -327,6 +339,39 @@ class CouncilClient {
       }
     }
     return categories;
+  }
+
+  /// D-148/D-068: proposes habits for every category in [requests] in one
+  /// call — habits are a single derivation for the pyramid. Each request
+  /// carries its own cap, allocated by the caller so the pyramid stays at
+  /// or under R-HABITS' total. Returns habits keyed by category name.
+  Future<Map<String, List<String>>> derivePyramidHabits({
+    required String sessionId,
+    required List<HabitProposalRequest> requests,
+  }) async {
+    final data = await _post('deriveHabits', {
+      'sessionId': sessionId,
+      'categories': [
+        for (final r in requests)
+          {
+            'name': r.categoryName,
+            if (r.essence != null) 'essence': r.essence,
+            'maxAllowed': r.maxAllowed,
+          }
+      ],
+    });
+    final raw = (data['habitsByCategory'] as Map?)?.cast<String, dynamic>() ??
+        const <String, dynamic>{};
+    final result = {
+      for (final entry in raw.entries)
+        entry.key: (entry.value as List<dynamic>).map((h) => h as String).toList(),
+    };
+    if (result.values.any((habits) => habits.any(looksLikePlaceholder))) {
+      throw CouncilClientException(
+          'The Council of Advisors needs a bit more to go on — try adding a little '
+          'more detail and try again.');
+    }
+    return result;
   }
 
   /// D-039/D-068: proposes 1 to [maxAllowed] habits for one category

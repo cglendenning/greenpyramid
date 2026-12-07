@@ -72,7 +72,8 @@ void main() {
     });
 
     test('a per-minute refusal waits out the window once, then retries', () {
-      final start = source.indexOf('Future<List<String>> _proposeHabitsPaced(');
+      final start = source
+          .indexOf('Future<Map<String, List<String>>> _proposeHabitsPaced(');
       final body = source.substring(
           start, source.indexOf('Future<void> _loadAllHabits()', start));
       expect(body, contains("e.scope == 'minute'"));

@@ -76,6 +76,21 @@ class SetupDraftStore {
     );
   }
 
+  /// D-112: whether [uid] already holds a completed pyramid in the cloud.
+  Future<bool> isSetupComplete(String uid) async {
+    final root = cloud.collection('users').doc(uid);
+    final snapshots = await Future.wait([
+      withRemoteDeadline(root.get()),
+      withRemoteDeadline(root.collection('profile').doc('main').get()),
+    ]);
+    final account = snapshots[0].data();
+    final profile = snapshots[1].data();
+    return account?['setupComplete'] == true ||
+        account?['setupCompletionId'] != null ||
+        profile?['setupComplete'] == true ||
+        profile?['setupCompletedAt'] != null;
+  }
+
   /// Copies an in-flight setup draft to the account selected by a provider
   /// sign-in that collided with an existing Firebase account.
   ///
@@ -89,26 +104,22 @@ class SetupDraftStore {
   /// A completed destination account is left untouched. A destination draft
   /// is replaced only when this source draft is further along, preventing a
   /// retry from regressing an already recovered setup.
+  /// [replaceCompletedDestination] is set only after the person has
+  /// explicitly chosen this draft over the destination's existing pyramid
+  /// (D-112); without it a completed destination is never touched.
   Future<bool> transferForAccountSwitch({
     required String fromUid,
     required String toUid,
+    bool replaceCompletedDestination = false,
   }) async {
     if (fromUid == toUid) return false;
     final source = await load(fromUid);
     if (source == null) return false;
 
     final destinationRoot = cloud.collection('users').doc(toUid);
-    final snapshots = await Future.wait([
-      destinationRoot.get(),
-      destinationRoot.collection('profile').doc('main').get(),
-    ]);
-    final root = snapshots[0].data();
-    final profile = snapshots[1].data();
-    final destinationComplete = root?['setupComplete'] == true ||
-        root?['setupCompletionId'] != null ||
-        profile?['setupComplete'] == true ||
-        profile?['setupCompletedAt'] != null;
-    if (destinationComplete) return false;
+    if (!replaceCompletedDestination && await isSetupComplete(toUid)) {
+      return false;
+    }
 
     final session = Map<String, dynamic>.from(
         (source['session'] as Map).cast<String, dynamic>());

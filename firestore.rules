@@ -52,11 +52,15 @@ service cloud.firestore {
     // fields everywhere else under users/{uid}.
     match /users/{uid}/councilSessions/{sessionId} {
       allow read: if isOwner(uid);
+      // D-112: recovering a setup draft into an account that already
+      // exists creates the session together with its draft and the
+      // recovery provenance, all user-owned setup content.
       allow create: if isOwner(uid)
         && request.resource.data.keys().hasOnly([
           'type', 'categoryId', 'createdAt', 'lastUpdatedAt', 'messages',
           'rotationOrder', 'sliderSettings', 'isComplete',
-          'totalInputTokens', 'totalOutputTokens'
+          'totalInputTokens', 'totalOutputTokens', 'setupDraft',
+          'recoveredFromAnonymousUid', 'recoveredAt'
         ])
         && request.resource.data.keys().hasAll([
           'type', 'createdAt', 'lastUpdatedAt', 'messages', 'rotationOrder',
@@ -72,7 +76,9 @@ service cloud.firestore {
       allow update: if isOwner(uid)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'messages', 'lastUpdatedAt', 'totalInputTokens',
-          'totalOutputTokens', 'isComplete', 'setupDraft'
+          'totalOutputTokens', 'isComplete', 'setupDraft',
+          'recoveredFromAnonymousUid', 'recoveredAt', 'supersededBy',
+          'supersededAt'
         ]);
     }
 
