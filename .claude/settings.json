@@ -1,8 +1,8 @@
 {
   "permissions": {
     "allow": [
-      "Bash(/Users/craig/development/flutter/bin/flutter analyze *)",
-      "Bash(/Users/craig/development/flutter/bin/flutter test *)",
+      "Bash(/opt/homebrew/share/flutter/bin/flutter analyze *)",
+      "Bash(/opt/homebrew/share/flutter/bin/flutter test *)",
       "Bash(firebase functions:log *)",
       "Bash(xcrun simctl list *)",
       "Bash(xcrun simctl runtime *)",
@@ -10,7 +10,7 @@
       "Bash(flutter analyze *)",
       "Bash(flutter test *)",
       "Bash(flutter doctor *)",
-      "Bash(export PATH=\"/Users/craig/development/flutter/bin:$PATH\")",
+      "Bash(export PATH=\"/opt/homebrew/share/flutter/bin:$PATH\")",
       "Bash(host *)",
       "Bash(gem list *)",
       "Bash(xcrun simctl io booted screenshot *)",
